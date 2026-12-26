@@ -2,6 +2,26 @@ import { NextRequest, NextResponse } from 'next/server'
 import QRCode from 'qrcode'
 import sharp from 'sharp'
 
+import { fetchPublicImage, readUpTo } from '@/lib/public-image'
+
+// The most digits a QR code can hold; any other text holds less
+const MAX_VALUE_LENGTH = 7089
+const MAX_BODY_BYTES = 64 * 1024
+const MAX_CENTER_IMAGE_PIXELS = 25_000_000
+const MAX_OPEN_RENDERS = 20
+
+// Center images come from strangers: only these formats are decoded
+sharp.block({ operation: ['VipsForeignLoad'] })
+sharp.unblock({
+  operation: [
+    'VipsForeignLoadPngBuffer',
+    'VipsForeignLoadJpegBuffer',
+    'VipsForeignLoadWebpBuffer',
+    'VipsForeignLoadNsgifBuffer',
+    'VipsForeignLoadSvgBuffer',
+  ],
+})
+
 type GradientDirection =
   | 'horizontal'
   | 'vertical'
@@ -59,7 +79,7 @@ async function generateQrMask(
   return Buffer.from(base64Data, 'base64')
 }
 
-async function renderPngQr(options: {
+type RenderOptions = {
   value: string
   size: number
   margin: number
@@ -74,7 +94,37 @@ async function renderPngQr(options: {
   overlayBackground: string
   overlayRadius: number
   overlayScale: number
-}): Promise<Buffer> {
+}
+
+let openRenders = 0
+let lastRender: Promise<unknown> = Promise.resolve()
+
+// Large images drawn at the same time run the server out of memory, so they take turns
+async function renderPngQr(options: RenderOptions): Promise<Buffer> {
+  openRenders++
+  try {
+    const centerImage = options.centerImageUrl
+      ? await fetchPublicImage(options.centerImageUrl).catch(() => null)
+      : null
+    const render = lastRender.then(() => drawPngQr(options, centerImage))
+    lastRender = render.catch(() => null)
+    return await render
+  } finally {
+    openRenders--
+  }
+}
+
+function tooManyRenders() {
+  return NextResponse.json(
+    { error: 'Too many requests at the moment, please try again' },
+    { status: 503, headers: { 'Retry-After': '5' } }
+  )
+}
+
+async function drawPngQr(
+  options: RenderOptions,
+  centerImage: Buffer | null
+): Promise<Buffer> {
   const {
     value,
     size,
@@ -86,7 +136,6 @@ async function renderPngQr(options: {
     gradientStart,
     gradientEnd,
     gradientDirection,
-    centerImageUrl,
     overlayBackground,
     overlayRadius,
     overlayScale,
@@ -131,43 +180,42 @@ async function renderPngQr(options: {
     .toBuffer()
 
   // Center image overlay (optional)
-  if (centerImageUrl) {
+  if (centerImage) {
     try {
-      const response = await fetch(centerImageUrl)
-      if (response.ok) {
-        const arr = await response.arrayBuffer()
-        const overlaySize = Math.floor(size * overlayScale)
-        const offset = Math.floor((size - overlaySize) / 2)
+      const overlaySize = Math.floor(size * overlayScale)
+      const offset = Math.floor((size - overlaySize) / 2)
 
-        // Rounded background behind the logo
-        const roundedBgSvg = Buffer.from(
-          `<svg xmlns="http://www.w3.org/2000/svg" width="${overlaySize}" height="${overlaySize}">
+      // Rounded background behind the logo
+      const roundedBgSvg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${overlaySize}" height="${overlaySize}">
   <rect x="0" y="0" width="${overlaySize}" height="${overlaySize}" rx="${overlayRadius}" ry="${overlayRadius}" fill="${overlayBackground}"/>
 </svg>`
-        )
+      )
 
-        // Clip the image with rounded rect
-        const roundedMaskSvg = Buffer.from(
-          `<svg xmlns="http://www.w3.org/2000/svg" width="${overlaySize}" height="${overlaySize}">
+      // Clip the image with rounded rect
+      const roundedMaskSvg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${overlaySize}" height="${overlaySize}">
   <rect x="0" y="0" width="${overlaySize}" height="${overlaySize}" rx="${overlayRadius}" ry="${overlayRadius}" fill="#fff"/>
 </svg>`
-        )
+      )
 
-        const clippedLogo = await sharp(Buffer.from(arr))
-          .resize(overlaySize, overlaySize, { fit: 'cover' })
-          .composite([{ input: roundedMaskSvg, blend: 'dest-in' }])
-          .png()
-          .toBuffer()
+      const clippedLogo = await sharp(centerImage, {
+        limitInputPixels: MAX_CENTER_IMAGE_PIXELS,
+      })
+        .timeout({ seconds: 5 })
+        .resize(overlaySize, overlaySize, { fit: 'cover' })
+        .composite([{ input: roundedMaskSvg, blend: 'dest-in' }])
+        .png()
+        .toBuffer()
 
-        // Compose in order: rounded bg, then clipped logo
-        output = await sharp(output)
-          .composite([
-            { input: roundedBgSvg, left: offset, top: offset },
-            { input: clippedLogo, left: offset, top: offset },
-          ])
-          .png()
-          .toBuffer()
-      }
+      // Compose in order: rounded bg, then clipped logo
+      output = await sharp(output)
+        .composite([
+          { input: roundedBgSvg, left: offset, top: offset },
+          { input: clippedLogo, left: offset, top: offset },
+        ])
+        .png()
+        .toBuffer()
     } catch {
       // ignore overlay errors and return base QR
     }
@@ -199,21 +247,28 @@ export async function GET(request: NextRequest) {
     const overlayScale = parseFloat(searchParams.get('overlayScale') ?? '0.24')
 
     // Validation
-    if (!value || value.trim() === '') {
+    if (typeof value !== 'string' || value.trim() === '') {
       return NextResponse.json(
         { error: 'Missing or empty value parameter' },
         { status: 400 }
       )
     }
 
-    if (size < 64 || size > 2048) {
+    if (value.length > MAX_VALUE_LENGTH) {
+      return NextResponse.json(
+        { error: 'Value is too long for a QR code' },
+        { status: 400 }
+      )
+    }
+
+    if (!(size >= 64 && size <= 2048)) {
       return NextResponse.json(
         { error: 'Size must be between 64 and 2048' },
         { status: 400 }
       )
     }
 
-    if (margin < 0 || margin > 10) {
+    if (!(margin >= 0 && margin <= 10)) {
       return NextResponse.json(
         { error: 'Margin must be between 0 and 10' },
         { status: 400 }
@@ -255,14 +310,14 @@ export async function GET(request: NextRequest) {
       )
     }
 
-    if (overlayScale < 0.1 || overlayScale > 0.5) {
+    if (!(overlayScale >= 0.1 && overlayScale <= 0.5)) {
       return NextResponse.json(
         { error: 'Overlay scale must be between 0.1 and 0.5' },
         { status: 400 }
       )
     }
 
-    if (overlayRadius < 0 || overlayRadius > 50) {
+    if (!(overlayRadius >= 0 && overlayRadius <= 50)) {
       return NextResponse.json(
         { error: 'Overlay radius must be between 0 and 50' },
         { status: 400 }
@@ -347,6 +402,8 @@ export async function GET(request: NextRequest) {
       })
     }
 
+    if (openRenders >= MAX_OPEN_RENDERS) return tooManyRenders()
+
     // Use PNG path for everything else (supports gradients and overlay)
     const pngBuffer = await renderPngQr({
       value,
@@ -390,13 +447,18 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json()
+    const rawBody = await readUpTo(request.body ?? [], MAX_BODY_BYTES)
+    if (!rawBody) {
+      return NextResponse.json(
+        { error: 'Request body is too large' },
+        { status: 413 }
+      )
+    }
+    const body = JSON.parse(rawBody.toString())
 
     // Extract and validate parameters from JSON body
     const {
       value,
-      size = 320,
-      margin = 2,
       errorCorrectionLevel = 'H',
       colorMode = 'solid',
       foregroundColor = '#000000',
@@ -407,26 +469,36 @@ export async function POST(request: NextRequest) {
       format = 'png',
       centerImageUrl,
       overlayBackground = '#FFFFFF',
-      overlayRadius = 8,
-      overlayScale = 0.24,
     } = body
+    // These end up in SVG markup, so nothing but numbers may pass
+    const size = Number(body.size ?? 320)
+    const margin = Number(body.margin ?? 2)
+    const overlayRadius = Number(body.overlayRadius ?? 8)
+    const overlayScale = Number(body.overlayScale ?? 0.24)
 
     // Validation (same as GET)
-    if (!value || value.trim() === '') {
+    if (typeof value !== 'string' || value.trim() === '') {
       return NextResponse.json(
         { error: 'Missing or empty value parameter' },
         { status: 400 }
       )
     }
 
-    if (size < 64 || size > 2048) {
+    if (value.length > MAX_VALUE_LENGTH) {
+      return NextResponse.json(
+        { error: 'Value is too long for a QR code' },
+        { status: 400 }
+      )
+    }
+
+    if (!(size >= 64 && size <= 2048)) {
       return NextResponse.json(
         { error: 'Size must be between 64 and 2048' },
         { status: 400 }
       )
     }
 
-    if (margin < 0 || margin > 10) {
+    if (!(margin >= 0 && margin <= 10)) {
       return NextResponse.json(
         { error: 'Margin must be between 0 and 10' },
         { status: 400 }
@@ -468,14 +540,14 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    if (overlayScale < 0.1 || overlayScale > 0.5) {
+    if (!(overlayScale >= 0.1 && overlayScale <= 0.5)) {
       return NextResponse.json(
         { error: 'Overlay scale must be between 0.1 and 0.5' },
         { status: 400 }
       )
     }
 
-    if (overlayRadius < 0 || overlayRadius > 50) {
+    if (!(overlayRadius >= 0 && overlayRadius <= 50)) {
       return NextResponse.json(
         { error: 'Overlay radius must be between 0 and 50' },
         { status: 400 }
@@ -557,6 +629,8 @@ export async function POST(request: NextRequest) {
         },
       })
     }
+
+    if (openRenders >= MAX_OPEN_RENDERS) return tooManyRenders()
 
     const pngBuffer = await renderPngQr({
       value,

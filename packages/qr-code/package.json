@@ -2,12 +2,12 @@
     "author": "Faye",
     "dependencies": {
         "qrcode": "^1.5.4",
-        "sharp": "^0.34.3"
+        "sharp": "^0.35.6"
     },
     "description": "Local QR code generator with gradients and center-image overlays (Node)",
     "devDependencies": {
-        "@types/node": "^24",
-        "@types/qrcode": "^1.5.5"
+        "@types/node": "^24.19.5",
+        "@types/qrcode": "^1.5.6"
     },
     "exports": {
         ".": {

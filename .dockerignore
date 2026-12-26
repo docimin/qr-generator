@@ -1,0 +1,9 @@
+.git
+.github
+.idea
+**/.env*
+**/.next
+**/.turbo
+**/node_modules
+.dockerignore
+**/*.md
